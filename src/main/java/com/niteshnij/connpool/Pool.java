@@ -1,0 +1,136 @@
+package com.niteshnij.connpool;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
+
+/**
+ * Generic, production-grade connection pool.
+ *
+ * <p>Supports:
+ * <ul>
+ *   <li>Context-aware acquire with timeout</li>
+ *   <li>LIFO idle list for connection warmth</li>
+ *   <li>Min/max idle management</li>
+ *   <li>Idle timeout + max lifetime eviction (with jitter)</li>
+ *   <li>Pluggable health checks</li>
+ *   <li>Exponential backoff on factory failures</li>
+ *   <li>FIFO wait queue when pool is saturated</li>
+ *   <li>Prometheus metrics</li>
+ * </ul>
+ *
+ * @param <C> the connection type
+ */
+public class Pool<C> {
+
+    private static final Logger log = LoggerFactory.getLogger(Pool.class);
+
+    // --- configuration (immutable after construction) ---
+    final PoolConfig<C> config;
+
+    // --- state guarded by lock ---
+    final ReentrantLock lock = new ReentrantLock();
+
+    // LIFO idle list — most-recently-returned is at the front (peek/push front)
+    final Deque<PooledConn<C>> idleList = new ArrayDeque<>();
+
+    int numOpen  = 0;
+    int numInUse = 0;
+
+    // flag set during Close()
+    final AtomicBoolean closing = new AtomicBoolean(false);
+
+    // --- statistics counters (thread-safe, updated under lock or atomically) ---
+    final AtomicLong totalAcquired       = new AtomicLong(0);
+    final AtomicLong totalReleased       = new AtomicLong(0);
+    final AtomicLong totalCreated        = new AtomicLong(0);
+    final AtomicLong totalClosed         = new AtomicLong(0);
+    final AtomicLong closedIdleTimeout   = new AtomicLong(0);
+    final AtomicLong closedMaxLifetime   = new AtomicLong(0);
+    final AtomicLong factoryErrors       = new AtomicLong(0);
+    final AtomicLong healthCheckFailures = new AtomicLong(0);
+    final AtomicLong waitCount           = new AtomicLong(0);
+
+    // placeholder — wait queue and eviction wired in subsequent commits
+    // (kept here so the struct is complete and compilable)
+
+    Pool(PoolConfig<C> config) {
+        this.config = config;
+    }
+
+    // --- public API stubs (implemented in subsequent commits) ---
+
+    /**
+     * Acquire a connection, blocking up to {@code timeoutMs} milliseconds.
+     *
+     * @throws AcquireTimeoutException if no connection becomes available within the timeout
+     * @throws PoolClosedException     if the pool has been closed
+     * @throws PoolException           on factory or other internal error
+     */
+    public PooledConn<C> acquire(long timeoutMs) {
+        throw new UnsupportedOperationException("implemented in next commit");
+    }
+
+    /**
+     * Return a connection to the pool. Called by {@link PooledConn#release()}.
+     */
+    public void release(PooledConn<C> conn) {
+        throw new UnsupportedOperationException("implemented in next commit");
+    }
+
+    /**
+     * Drain the pool — close all idle and in-use connections gracefully.
+     */
+    public void close() {
+        throw new UnsupportedOperationException("implemented in next commit");
+    }
+
+    /**
+     * Returns an immutable snapshot of pool state. Thread-safe.
+     */
+    public PoolStats stats() {
+        lock.lock();
+        try {
+            return new PoolStats(
+                numOpen, idleList.size(), numInUse,
+                0,
+                totalAcquired.get(), totalReleased.get(),
+                totalCreated.get(), totalClosed.get(),
+                closedIdleTimeout.get(), closedMaxLifetime.get(),
+                factoryErrors.get(), healthCheckFailures.get(),
+                waitCount.get()
+            );
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    // --- internal helpers ---
+
+    /** Create and wrap a raw connection (called outside the lock). */
+    PooledConn<C> createConn(long timeoutMs) throws Exception {
+        C raw = config.getFactory().create(timeoutMs);
+        long now    = System.nanoTime();
+        long jitter = config.getMaxLifetimeJitter().isZero() ? 0
+                    : (long)(Math.random() * config.getMaxLifetimeJitter().toNanos());
+        long deadline = now + config.getMaxLifetime().toNanos() + jitter;
+        totalCreated.incrementAndGet();
+        return new PooledConn<>(raw, now, deadline, this);
+    }
+
+    /** Close raw connection, ignoring exceptions. */
+    void closeQuietly(C raw) {
+        try {
+            config.getCloseFunc().close(raw);
+        } catch (Exception e) {
+            log.warn("Error closing connection: {}", e.getMessage());
+        }
+        totalClosed.incrementAndGet();
+    }
+}
