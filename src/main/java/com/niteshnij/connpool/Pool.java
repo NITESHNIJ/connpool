@@ -5,9 +5,9 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -57,8 +57,9 @@ public class Pool<C> {
     final AtomicLong healthCheckFailures = new AtomicLong(0);
     final AtomicLong waitCount           = new AtomicLong(0);
 
-    // placeholder — wait queue and eviction wired in subsequent commits
-    // (kept here so the struct is complete and compilable)
+    // scheduler refs — set by PoolBuilder, shutdown in close()
+    ScheduledExecutorService evictionScheduler;
+    ScheduledExecutorService pingScheduler;
 
     Pool(PoolConfig<C> config) {
         this.config = config;
