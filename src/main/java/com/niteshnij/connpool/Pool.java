@@ -75,7 +75,54 @@ public class Pool<C> {
      * @throws PoolException           on factory or other internal error
      */
     public PooledConn<C> acquire(long timeoutMs) {
-        throw new UnsupportedOperationException("implemented in next commit");
+        if (closing.get()) throw new PoolClosedException();
+
+        // fast path: try the idle list first (LIFO, most-recently-returned first)
+        int healthAttempts = 0;
+        lock.lock();
+        try {
+            while (!idleList.isEmpty()) {
+                PooledConn<C> conn = idleList.pollFirst();
+                numInUse++;
+
+                // health check (if configured)
+                if (config.getHealthCheck() != null) {
+                    lock.unlock();
+                    boolean healthy;
+                    try {
+                        healthy = config.getHealthCheck().test(conn.get());
+                    } catch (Exception ex) {
+                        healthy = false;
+                    } finally {
+                        // re-acquire before next iteration
+                    }
+                    lock.lock();
+                    if (!healthy) {
+                        healthCheckFailures.incrementAndGet();
+                        numInUse--;
+                        numOpen--;
+                        lock.unlock();
+                        closeQuietly(conn.get());
+                        lock.lock();
+                        if (++healthAttempts >= config.getMaxHealthRetries()) break;
+                        continue;
+                    }
+                }
+
+                totalAcquired.incrementAndGet();
+                return conn;
+            }
+        } finally {
+            lock.unlock();
+        }
+
+        // no idle connection — slow path and blocked path handled in next commits
+        return acquireSlowPath(timeoutMs);
+    }
+
+    // stub — implemented in commit 8
+    PooledConn<C> acquireSlowPath(long timeoutMs) {
+        throw new UnsupportedOperationException("slow path — implemented in next commit");
     }
 
     /**
