@@ -120,9 +120,39 @@ public class Pool<C> {
         return acquireSlowPath(timeoutMs);
     }
 
-    // stub — implemented in commit 8
     PooledConn<C> acquireSlowPath(long timeoutMs) {
-        throw new UnsupportedOperationException("slow path — implemented in next commit");
+        // slow path: can we open a new connection?
+        lock.lock();
+        boolean canCreate;
+        try {
+            canCreate = (numOpen < config.getMaxOpen());
+            if (canCreate) numOpen++;
+        } finally {
+            lock.unlock();
+        }
+
+        if (canCreate) {
+            try {
+                PooledConn<C> conn = createConn(timeoutMs);
+                lock.lock();
+                try { numInUse++; } finally { lock.unlock(); }
+                totalAcquired.incrementAndGet();
+                return conn;
+            } catch (Exception e) {
+                factoryErrors.incrementAndGet();
+                lock.lock();
+                try { numOpen--; } finally { lock.unlock(); }
+                throw new PoolException("Factory failed to create connection", e);
+            }
+        }
+
+        // blocked path — pool saturated, handled in next commit
+        return acquireBlocked(timeoutMs);
+    }
+
+    // stub — implemented in commit 9
+    PooledConn<C> acquireBlocked(long timeoutMs) {
+        throw new UnsupportedOperationException("blocked path — implemented in next commit");
     }
 
     /**
