@@ -61,6 +61,9 @@ public class Pool<C> {
     ScheduledExecutorService evictionScheduler;
     ScheduledExecutorService pingScheduler;
 
+    // FIFO wait queue for saturated-pool callers (guarded by lock)
+    final WaitQueue<C> waitQueue = new WaitQueue<>();
+
     Pool(PoolConfig<C> config) {
         this.config = config;
     }
@@ -150,9 +153,37 @@ public class Pool<C> {
         return acquireBlocked(timeoutMs);
     }
 
-    // stub — implemented in commit 9
+    @SuppressWarnings("unchecked")
     PooledConn<C> acquireBlocked(long timeoutMs) {
-        throw new UnsupportedOperationException("blocked path — implemented in next commit");
+        // pool is saturated — park caller in the wait queue
+        WaitQueue.Entry<C> entry;
+        lock.lock();
+        try {
+            entry = waitQueue.enqueue();
+            waitCount.incrementAndGet();
+        } finally {
+            lock.unlock();
+        }
+
+        try {
+            Object result = entry.ch().poll(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (result == null) {
+                // timed out — remove ourselves from the queue
+                lock.lock();
+                try { waitQueue.remove(entry); } finally { lock.unlock(); }
+                throw new AcquireTimeoutException(timeoutMs);
+            }
+            if (result == WaitQueue.POOL_CLOSED) {
+                throw new PoolClosedException();
+            }
+            totalAcquired.incrementAndGet();
+            return (PooledConn<C>) result;
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            lock.lock();
+            try { waitQueue.remove(entry); } finally { lock.unlock(); }
+            throw new PoolException("Acquire interrupted", ie);
+        }
     }
 
     /**
