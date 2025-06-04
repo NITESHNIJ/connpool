@@ -188,9 +188,56 @@ public class Pool<C> {
 
     /**
      * Return a connection to the pool. Called by {@link PooledConn#release()}.
+     * Thread-safe. Never throws.
      */
     public void release(PooledConn<C> conn) {
-        throw new UnsupportedOperationException("implemented in next commit");
+        totalReleased.incrementAndGet();
+
+        // discard if unhealthy or pool is closing
+        if (conn.isUnhealthy() || closing.get()) {
+            lock.lock();
+            try {
+                numOpen--;
+                numInUse--;
+            } finally {
+                lock.unlock();
+            }
+            closeQuietly(conn.get());
+            MinIdleWarmer.replenish(this);
+            return;
+        }
+
+        conn.touchReturnTime();
+
+        lock.lock();
+        try {
+            numInUse--;
+            // deliver directly to the oldest waiter if any
+            if (!waitQueue.isEmpty()) {
+                WaitQueue.Entry<C> head = waitQueue.poll();
+                // numOpen stays the same — we're handing off ownership
+                try {
+                    head.ch().put(conn);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    // waiter was interrupted — just put it back in idle
+                    idleList.addFirst(conn);
+                }
+                return;
+            }
+            // push to front of idle list (LIFO)
+            idleList.addFirst(conn);
+            // discard excess if over maxIdle
+            while (idleList.size() > config.getMaxIdle()) {
+                PooledConn<C> excess = idleList.pollLast();
+                numOpen--;
+                lock.unlock();
+                closeQuietly(excess.get());
+                lock.lock();
+            }
+        } finally {
+            lock.unlock();
+        }
     }
 
     /**
