@@ -241,10 +241,37 @@ public class Pool<C> {
     }
 
     /**
-     * Drain the pool — close all idle and in-use connections gracefully.
+     * Drain the pool — close all idle connections and signal all waiting callers.
+     * In-use connections are closed when they are returned via release().
      */
     public void close() {
-        throw new UnsupportedOperationException("implemented in next commit");
+        if (!closing.compareAndSet(false, true)) return; // already closed
+
+        // shut down background threads
+        if (evictionScheduler != null) evictionScheduler.shutdownNow();
+        if (pingScheduler     != null) pingScheduler.shutdownNow();
+
+        // drain idle list and close all idle connections
+        java.util.List<PooledConn<C>> toClose = new java.util.ArrayList<>();
+        lock.lock();
+        try {
+            toClose.addAll(idleList);
+            idleList.clear();
+            numOpen -= toClose.size();
+
+            // signal all waiting callers with POOL_CLOSED sentinel
+            WaitQueue.Entry<C> waiter;
+            while ((waiter = waitQueue.poll()) != null) {
+                try { waiter.ch().put(WaitQueue.POOL_CLOSED); }
+                catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+            }
+        } finally {
+            lock.unlock();
+        }
+
+        for (PooledConn<C> conn : toClose) {
+            closeQuietly(conn.get());
+        }
     }
 
     /**
