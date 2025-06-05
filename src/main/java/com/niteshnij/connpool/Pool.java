@@ -282,7 +282,7 @@ public class Pool<C> {
         try {
             return new PoolStats(
                 numOpen, idleList.size(), numInUse,
-                0,
+                waitQueue.size(),
                 totalAcquired.get(), totalReleased.get(),
                 totalCreated.get(), totalClosed.get(),
                 closedIdleTimeout.get(), closedMaxLifetime.get(),
