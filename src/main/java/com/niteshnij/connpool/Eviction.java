@@ -6,6 +6,8 @@ import org.slf4j.LoggerFactory;
 import java.util.*;
 import java.util.concurrent.*;
 
+// Eviction is intentionally package-private — pool internals only.
+
 /**
  * Background eviction sweeper. Walks the idle list and closes connections that have exceeded
  * their idle timeout or max lifetime. After eviction, signals the min-idle warmer.
@@ -30,24 +32,25 @@ public final class Eviction {
     static <C> void sweep(Pool<C> pool) {
         if (pool.closing.get()) return;
 
-        long now               = System.nanoTime();
-        long idleTimeoutNanos  = pool.config.getIdleTimeout().toNanos();
+        long now              = System.nanoTime();
+        long idleTimeoutNanos = pool.config.getIdleTimeout().toNanos();
 
         List<PooledConn<C>> toClose = new ArrayList<>();
 
         pool.lock.lock();
         try {
-            // walk from tail (LRU — least recently used) toward head
-            Iterator<PooledConn<C>> it = ((ArrayDeque<PooledConn<C>>) pool.idleList).descendingIterator();
+            // descending iterator walks from tail (LRU — least recently used) toward head
+            // so we evict the coldest connections first
+            Iterator<PooledConn<C>> it = pool.idleList.descendingIterator();
             while (it.hasNext()) {
                 PooledConn<C> conn = it.next();
-                boolean idleExpired    = (now - conn.getLastReturnedAtNanos()) > idleTimeoutNanos;
+                boolean idleExpired     = (now - conn.getLastReturnedAtNanos()) > idleTimeoutNanos;
                 boolean lifetimeExpired = now > conn.getLifetimeDeadlineNanos();
                 if (idleExpired || lifetimeExpired) {
                     it.remove();
                     pool.numOpen--;
                     toClose.add(conn);
-                    if (idleExpired)    pool.closedIdleTimeout.incrementAndGet();
+                    if (idleExpired)     pool.closedIdleTimeout.incrementAndGet();
                     if (lifetimeExpired) pool.closedMaxLifetime.incrementAndGet();
                 }
             }
@@ -57,11 +60,13 @@ public final class Eviction {
 
         for (PooledConn<C> conn : toClose) {
             pool.closeQuietly(conn.get());
-            log.debug("Evicted connection (age={}ms)", (now - conn.getCreatedAtNanos()) / 1_000_000);
+            log.debug("Evicted conn created={}ms ago, idle={}ms",
+                (now - conn.getCreatedAtNanos())    / 1_000_000,
+                (now - conn.getLastReturnedAtNanos()) / 1_000_000);
         }
 
-        // signal warmer to top up minIdle
         if (!toClose.isEmpty()) {
+            log.debug("Sweep evicted {} connections, triggering min-idle replenishment", toClose.size());
             MinIdleWarmer.replenish(pool);
         }
     }
