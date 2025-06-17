@@ -203,7 +203,7 @@ public class Pool<C> {
                 lock.unlock();
             }
             closeQuietly(conn.get());
-            MinIdleWarmer.replenish(this);
+            WarmupStrategy.onDiscardedRelease(this);
             return;
         }
 
