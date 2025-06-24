@@ -124,7 +124,6 @@ public class Pool<C> {
     }
 
     PooledConn<C> acquireSlowPath(long timeoutMs) {
-        // slow path: can we open a new connection?
         lock.lock();
         boolean canCreate;
         try {
@@ -135,21 +134,40 @@ public class Pool<C> {
         }
 
         if (canCreate) {
-            try {
-                PooledConn<C> conn = createConn(timeoutMs);
-                lock.lock();
-                try { numInUse++; } finally { lock.unlock(); }
-                totalAcquired.incrementAndGet();
-                return conn;
-            } catch (Exception e) {
-                factoryErrors.incrementAndGet();
-                lock.lock();
-                try { numOpen--; } finally { lock.unlock(); }
-                throw new PoolException("Factory failed to create connection", e);
+            ExponentialBackoff backoff = new ExponentialBackoff(config);
+            long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+            int retries = 0;
+            while (true) {
+                try {
+                    long remaining = Math.max(1, (deadline - System.nanoTime()) / 1_000_000);
+                    PooledConn<C> conn = createConn(remaining);
+                    lock.lock();
+                    try { numInUse++; } finally { lock.unlock(); }
+                    totalAcquired.incrementAndGet();
+                    return conn;
+                } catch (Exception e) {
+                    factoryErrors.incrementAndGet();
+                    if (++retries > config.getMaxFactoryRetries()
+                            || System.nanoTime() >= deadline) {
+                        lock.lock();
+                        try { numOpen--; } finally { lock.unlock(); }
+                        throw new PoolException("Factory failed after " + retries + " retries", e);
+                    }
+                    Duration delay = backoff.next();
+                    try {
+                        long sleepMs = Math.min(delay.toMillis(),
+                            (deadline - System.nanoTime()) / 1_000_000);
+                        if (sleepMs > 0) Thread.sleep(sleepMs);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        lock.lock();
+                        try { numOpen--; } finally { lock.unlock(); }
+                        throw new PoolException("Acquire interrupted during backoff", ie);
+                    }
+                }
             }
         }
 
-        // blocked path — pool saturated, handled in next commit
         return acquireBlocked(timeoutMs);
     }
 
