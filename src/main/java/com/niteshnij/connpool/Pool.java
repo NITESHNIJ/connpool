@@ -64,9 +64,15 @@ public class Pool<C> {
     // FIFO wait queue for saturated-pool callers (guarded by lock)
     final WaitQueue<C> waitQueue = new WaitQueue<>();
 
+    // optional metrics — set after construction via Pool.setMetrics()
+    volatile PoolMetrics<C> metrics;
+
     Pool(PoolConfig<C> config) {
         this.config = config;
     }
+
+    /** Attach a metrics collector. Call before first acquire(). */
+    public void setMetrics(PoolMetrics<C> m) { this.metrics = m; }
 
     // --- public API stubs (implemented in subsequent commits) ---
 
@@ -79,6 +85,7 @@ public class Pool<C> {
      */
     public PooledConn<C> acquire(long timeoutMs) {
         if (closing.get()) throw new PoolClosedException();
+        long acquireStartNanos = System.nanoTime();
 
         // fast path: try the idle list first (LIFO, most-recently-returned first)
         int healthAttempts = 0;
@@ -113,14 +120,17 @@ public class Pool<C> {
                 }
 
                 totalAcquired.incrementAndGet();
+                recordAcquireDuration(acquireStartNanos);
                 return conn;
             }
         } finally {
             lock.unlock();
         }
 
-        // no idle connection — slow path and blocked path handled in next commits
-        return acquireSlowPath(timeoutMs);
+        // no idle connection — slow path and blocked path
+        PooledConn<C> conn = acquireSlowPath(timeoutMs);
+        recordAcquireDuration(acquireStartNanos);
+        return conn;
     }
 
     PooledConn<C> acquireSlowPath(long timeoutMs) {
@@ -313,6 +323,11 @@ public class Pool<C> {
     }
 
     // --- internal helpers ---
+
+    private void recordAcquireDuration(long startNanos) {
+        PoolMetrics<C> m = metrics;
+        if (m != null) m.recordAcquire((System.nanoTime() - startNanos) / 1e9);
+    }
 
     /** Create and wrap a raw connection (called outside the lock). */
     PooledConn<C> createConn(long timeoutMs) throws Exception {
