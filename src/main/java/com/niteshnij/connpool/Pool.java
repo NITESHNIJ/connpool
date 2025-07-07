@@ -183,8 +183,8 @@ public class Pool<C> {
 
     @SuppressWarnings("unchecked")
     PooledConn<C> acquireBlocked(long timeoutMs) {
-        // pool is saturated — park caller in the wait queue
         WaitQueue.Entry<C> entry;
+        long waitStartNanos = System.nanoTime();
         lock.lock();
         try {
             entry = waitQueue.enqueue();
@@ -195,6 +195,9 @@ public class Pool<C> {
 
         try {
             Object result = entry.ch().poll(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+            // record wait duration regardless of outcome
+            PoolMetrics<C> m = metrics;
+            if (m != null) m.recordWait((System.nanoTime() - waitStartNanos) / 1e9);
             if (result == null) {
                 // timed out — remove ourselves from the queue
                 lock.lock();
